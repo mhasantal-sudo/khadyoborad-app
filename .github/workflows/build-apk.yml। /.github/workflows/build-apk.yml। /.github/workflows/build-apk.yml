@@ -1,0 +1,88 @@
+name: Build APK from ZIP
+
+on:
+  push:
+    paths:
+      - '*.zip'
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Unzip uploaded project
+        id: unzip
+        run: |
+          ZIP=$(git diff --name-only HEAD~1 HEAD -- '*.zip' 2>/dev/null | head -1 || true)
+          [ -z "$ZIP" ] && ZIP=$(ls -t *.zip 2>/dev/null | head -1 || true)
+          if [ -z "$ZIP" ]; then echo "No zip file found in repo root"; exit 1; fi
+          echo "Using zip: $ZIP"
+          mkdir -p "$RUNNER_TEMP/proj"
+          unzip -q -o "$ZIP" -d "$RUNNER_TEMP/proj"
+          CFG=$(find "$RUNNER_TEMP/proj" -name capacitor.config.json -not -path '*/node_modules/*' | head -1)
+          if [ -z "$CFG" ]; then echo "capacitor.config.json not found inside zip"; exit 1; fi
+          echo "dir=$(dirname "$CFG")" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install dependencies & add Android platform
+        working-directory: ${{ steps.unzip.outputs.dir }}
+        run: |
+          npm install
+          npx cap add android
+
+      - name: Generate app icons (optional)
+        continue-on-error: true
+        working-directory: ${{ steps.unzip.outputs.dir }}
+        run: |
+          npm install --no-save @capacitor/assets
+          npx capacitor-assets generate --android
+
+      - name: Sync web assets
+        working-directory: ${{ steps.unzip.outputs.dir }}
+        run: npx cap sync android
+
+      - name: Configure permissions
+        working-directory: ${{ steps.unzip.outputs.dir }}
+        run: |
+          MANIFEST="android/app/src/main/AndroidManifest.xml"
+          for PERM in INTERNET ACCESS_NETWORK_STATE CAMERA; do
+            if ! grep -q "android.permission.$PERM" "$MANIFEST"; then
+              sed -i "s|<application|<uses-permission android:name=\"android.permission.$PERM\" />\n    <application|" "$MANIFEST"
+            fi
+          done
+          if ! grep -q "usesCleartextTraffic" "$MANIFEST"; then
+            sed -i 's|<application|<application android:usesCleartextTraffic="true"|' "$MANIFEST"
+          fi
+
+      - name: Build debug APK
+        working-directory: ${{ steps.unzip.outputs.dir }}/android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Khadyoborad-App-APK
+          path: ${{ steps.unzip.outputs.dir }}/android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
